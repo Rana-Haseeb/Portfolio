@@ -20,7 +20,7 @@ Rana Muhammad Haseeb Khan — Software Engineer · AI/ML Enthusiast · Full-Stac
 ![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
 ![Tailwind](https://img.shields.io/badge/Tailwind-3.4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white)
 ![Framer Motion](https://img.shields.io/badge/Framer_Motion-11-0055FF?style=for-the-badge&logo=framer&logoColor=white)
-![OpenRouter](https://img.shields.io/badge/AI-OpenRouter-e0402f?style=for-the-badge)
+![Groq](https://img.shields.io/badge/AI-Groq_gpt--oss--120b-e0402f?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-MIT-555?style=for-the-badge)
 
 <br/>
@@ -47,7 +47,7 @@ You maintain **three things**: your photo, your résumé, and one number. Everyt
 | **Live deployments** stat | Count of repos with a Website URL | hourly |
 | **"Currently building…"** line | Your most recently pushed repo | hourly |
 | **"Latest from GitHub"** feed (6 newest) | GitHub repos API | hourly |
-| **AI-polished titles & taglines** for the feed | OpenRouter LLM | on repo change (cached) |
+| **AI-polished titles & taglines** for the feed | Groq LLM (gpt-oss-120b) | on repo change (cached) |
 
 > Powered by Next.js **ISR** (`revalidate`) — the page regenerates in the background, so visitors always get an instant, current page.
 
@@ -75,14 +75,14 @@ Plus: a percentage **preloader**, **magnetic** buttons, a theme-aware **custom c
 - **TypeScript** (strict)
 - **Tailwind CSS** + CSS custom properties for theming
 - **Framer Motion** + hand-rolled `requestAnimationFrame` physics (magnifier lens)
-- **OpenRouter** (OpenAI-compatible) for AI enrichment — free model, cached
+- **Groq** (OpenAI-compatible, gpt-oss-120b) for AI enrichment — fast, cached, with OpenRouter fallback
 - **next/font** self-hosting: Bricolage Grotesque · Hanken Grotesk · JetBrains Mono
 - **next-themes** for the light/dark switch
 
 ## 🗺️ How the live data flows
 
 ```
-        GitHub REST API                 OpenRouter (LLM)
+        GitHub REST API                 Groq (LLM)
               │                                │
    ┌──────────┴───────────┐                    │
    ▼                      ▼                     ▼
@@ -122,7 +122,7 @@ src/
 ├── data/                     # site · projects · skills · experience
 ├── lib/
 │   ├── github.ts             # live GitHub fetchers (ISR)
-│   ├── ai.ts                 # OpenRouter enrichment (cached, graceful)
+│   ├── ai.ts                 # Groq/OpenRouter enrichment (cached, graceful)
 │   └── utils.ts
 └── hooks/                    # useMediaQuery / usePrefersReducedMotion
 ```
@@ -147,8 +147,9 @@ npm run build && npm start
 | --- | --- | --- |
 | `NEXT_PUBLIC_SITE_URL` | for deploy | Canonical URLs, sitemap, robots, OG tags |
 | `NEXT_PUBLIC_PROFILE_IMAGE_URL` | recommended | Externally-hosted photo URL (keeps it out of the repo) |
-| `OPENROUTER_API_KEY` | optional | Enables AI-polished project write-ups |
-| `OPENROUTER_MODEL` | optional | Defaults to a benchmarked free model |
+| `GROQ_API_KEY` | recommended | Enables AI-polished project write-ups (primary provider) |
+| `GROQ_MODEL` | optional | Defaults to `openai/gpt-oss-120b` |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | optional | Fallback AI provider if no Groq key |
 | `GITHUB_TOKEN` | optional | Raises GitHub API rate limit 60→5000/hr |
 
 Everything works without the optional ones — they just unlock more.
@@ -171,7 +172,7 @@ The photo is **gitignored** and loaded from `NEXT_PUBLIC_PROFILE_IMAGE_URL`:
    git push -u origin main
    ```
 2. On **vercel.com** → sign in with GitHub → **Add New → Project** → import the repo → **Deploy**.
-3. In **Settings → Environment Variables**, add `NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_PROFILE_IMAGE_URL`, and (optionally) `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` / `GITHUB_TOKEN`. Redeploy.
+3. In **Settings → Environment Variables**, add `NEXT_PUBLIC_SITE_URL`, `GROQ_API_KEY` / `GROQ_MODEL`, and (optionally) `NEXT_PUBLIC_PROFILE_IMAGE_URL` / `GITHUB_TOKEN`. Redeploy.
 4. Free `*.vercel.app` domain with HTTPS; every `git push` auto-deploys.
 
 ## 📈 Performance & SEO

@@ -1,21 +1,25 @@
 /**
- * AI enrichment of GitHub repos via OpenRouter (OpenAI-compatible API).
+ * AI enrichment of GitHub repos via an OpenAI-compatible chat API.
  *
  * Raw GitHub data is messy — repo names like "Ai-Task-Management-System" and
- * terse descriptions. When an OPENROUTER_API_KEY is present, each repo is passed
- * to an LLM that returns a polished product-style title, a punchy tagline, a
- * category, and a tech stack — so new repos appear on the site already looking
- * portfolio-ready, with zero manual editing.
+ * terse descriptions. When a key is present, each repo is passed to an LLM that
+ * returns a polished product-style title, a punchy tagline, a category, and a
+ * tech stack — so new repos appear on the site already looking portfolio-ready,
+ * with zero manual editing.
+ *
+ * Provider: Groq is primary (high free rate limits, very fast; default model
+ * gpt-oss-120b, benchmarked best on this task). OpenRouter is an automatic
+ * fallback if only its key is set.
  *
  * Design notes:
  *  - Results are cached per repo id + updated_at (via unstable_cache), so the
- *    LLM only runs when a repo actually changes — cheap, and free-tier friendly.
+ *    LLM only runs when a repo actually changes — cheap and rate-limit friendly.
  *  - Everything degrades gracefully: no key, an API error, a timeout, or bad
  *    JSON all fall back to a tidy deterministic version of the raw data, so the
  *    build and page never depend on the AI succeeding.
  *
- * Configure in .env: OPENROUTER_API_KEY (required to enable) and optionally
- * OPENROUTER_MODEL (defaults to a free model).
+ * Configure in .env: GROQ_API_KEY (+ optional GROQ_MODEL). Or OPENROUTER_API_KEY
+ * (+ optional OPENROUTER_MODEL) as a fallback.
  */
 
 import { unstable_cache } from "next/cache";
@@ -35,12 +39,46 @@ export type EnrichedRepo = {
   aiEnhanced: boolean;
 };
 
-const ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
-// Default model chosen by benchmarking free OpenRouter models on this exact
-// task: gemma-4-26b returned clean JSON reliably and fast, while larger free
-// models were rate-limited or leaked reasoning prose. Override via env if needed.
-const MODEL =
-  process.env.OPENROUTER_MODEL || "google/gemma-4-26b-a4b-it:free";
+type Provider = {
+  url: string;
+  key: string;
+  model: string;
+  isGptOss: boolean;
+  isOpenRouter: boolean;
+};
+
+/**
+ * Resolve the LLM provider. Groq is primary — much higher free rate limits and
+ * very fast, and gpt-oss-120b gave the cleanest results in benchmarking on this
+ * exact task. OpenRouter is an automatic fallback if only its key is set.
+ * Returns null when no key is configured, so the site degrades to the tidy
+ * deterministic prettify fallback.
+ */
+function resolveProvider(): Provider | null {
+  const groqKey = process.env.GROQ_API_KEY;
+  if (groqKey) {
+    const model = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+    return {
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      key: groqKey,
+      model,
+      isGptOss: model.includes("gpt-oss"),
+      isOpenRouter: false,
+    };
+  }
+  const orKey = process.env.OPENROUTER_API_KEY;
+  if (orKey) {
+    const model = process.env.OPENROUTER_MODEL || "google/gemma-4-26b-a4b-it:free";
+    return {
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      key: orKey,
+      model,
+      isGptOss: model.includes("gpt-oss"),
+      isOpenRouter: true,
+    };
+  }
+  return null;
+}
 
 const SYSTEM_PROMPT = `You are a portfolio copywriter. Given a GitHub repository, respond with ONLY a JSON object (no prose, no code fences) with exactly these keys:
 - "title": a clean product-style name in Title Case, no dashes or underscores, max 4 words
@@ -80,39 +118,49 @@ type AiFields = {
   stack: string[];
 };
 
-async function callOpenRouter(repo: GithubRepo): Promise<AiFields | null> {
-  const key = process.env.OPENROUTER_API_KEY;
-  if (!key) return null;
-
+async function callLLM(
+  repo: GithubRepo,
+  provider: Provider
+): Promise<AiFields | null> {
   try {
-    const res = await fetch(ENDPOINT, {
+    const body: Record<string, unknown> = {
+      model: provider.model,
+      temperature: 0.5,
+      max_tokens: 700,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: `Repo name: ${repo.name}\nDescription: ${
+            repo.description ?? "(none)"
+          }\nMain language: ${repo.language ?? "unknown"}\nTopics: ${
+            (repo.topics || []).join(", ") || "(none)"
+          }`,
+        },
+      ],
+    };
+    // gpt-oss reasoning models: keep reasoning short so it's fast and doesn't
+    // eat the token budget before the JSON answer. (Note: we intentionally do
+    // NOT use Groq's strict json_object mode — gpt-oss trips its validator; the
+    // tolerant extractJson below is more reliable.)
+    if (provider.isGptOss) body.reasoning_effort = "low";
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${provider.key}`,
+      "Content-Type": "application/json",
+    };
+    if (provider.isOpenRouter) {
+      headers["HTTP-Referer"] =
+        process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
+      headers["X-Title"] = "Rana Haseeb Portfolio";
+    }
+
+    const res = await fetch(provider.url, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-        // OpenRouter attribution headers (optional but recommended).
-        "HTTP-Referer":
-          process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000",
-        "X-Title": "Rana Haseeb Portfolio",
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        temperature: 0.5,
-        max_tokens: 220,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          {
-            role: "user",
-            content: `Repo name: ${repo.name}\nDescription: ${
-              repo.description ?? "(none)"
-            }\nMain language: ${repo.language ?? "unknown"}\nTopics: ${
-              (repo.topics || []).join(", ") || "(none)"
-            }`,
-          },
-        ],
-      }),
-      // Never let a slow free model hang the render.
-      signal: AbortSignal.timeout(12000),
+      headers,
+      body: JSON.stringify(body),
+      // Never let a slow model hang the render.
+      signal: AbortSignal.timeout(15000),
     });
 
     if (!res.ok) return null;
@@ -155,19 +203,20 @@ export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
     aiEnhanced: false,
   };
 
-  if (!process.env.OPENROUTER_API_KEY) return fallback;
+  const provider = resolveProvider();
+  if (!provider) return fallback;
 
-  // Cache keyed by repo id + updated_at, so the LLM only runs when the repo
-  // changes. Regenerates automatically after a push (updated_at changes the key).
-  // Throwing on a miss keeps transient failures (e.g. rate limits) OUT of the
-  // cache, so they're retried on the next revalidation instead of stuck for a week.
+  // Cache keyed by repo id + updated_at (+ model), so the LLM only runs when the
+  // repo changes. Regenerates automatically after a push (updated_at changes the
+  // key) or a model switch. Throwing on a miss keeps transient failures (e.g.
+  // rate limits) OUT of the cache, so they're retried on the next revalidation.
   const getCached = unstable_cache(
     async () => {
-      const result = await callOpenRouter(repo);
+      const result = await callLLM(repo, provider);
       if (!result) throw new Error("enrich-miss");
       return result;
     },
-    ["repo-enrich", String(repo.id), repo.updated_at, MODEL],
+    ["repo-enrich", String(repo.id), repo.updated_at, provider.model],
     { revalidate: 60 * 60 * 24 * 7 }
   );
 
