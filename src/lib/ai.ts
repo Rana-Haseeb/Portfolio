@@ -104,6 +104,28 @@ function prettify(name: string): string {
     .trim();
 }
 
+/** Trim to a max length without slicing a word in half. */
+function trimWords(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const space = cut.lastIndexOf(" ");
+  return (space > max * 0.5 ? cut.slice(0, space) : cut).replace(/[\s/·,-]+$/, "");
+}
+
+/** Fix casing the models get wrong, e.g. "Ai Data Cleaner" -> "AI Data Cleaner". */
+function fixAcronyms(text: string): string {
+  return text
+    .replace(/\bAi\b/g, "AI")
+    .replace(/\bMl\b/g, "ML")
+    .replace(/\bApi\b/g, "API")
+    .replace(/\bUi\b/g, "UI")
+    .replace(/\bUx\b/g, "UX")
+    .replace(/\bNyc\b/g, "NYC")
+    .replace(/\bCsv\b/g, "CSV")
+    .replace(/\bLlm\b/gi, "LLM");
+}
+
 /** Pull the first JSON object out of a model response, tolerating fences/prose. */
 function extractJson(text: string): Record<string, unknown> | null {
   try {
@@ -126,15 +148,36 @@ type AiFields = {
   highlight: number | null;
 };
 
-async function callLLM(
+/** Bump when the prompt or output formatting changes, to invalidate old cache. */
+const CACHE_VERSION = "v2";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Model chain, tried in order. The primary is the highest quality; the llama
+ * fallbacks spend no reasoning tokens, so they still succeed when the
+ * tokens-per-minute budget is tight (Groq free tier is 8k TPM, and a cold build
+ * enriches dozens of repos at once).
+ */
+function modelChain(provider: Provider): string[] {
+  if (provider.isOpenRouter) return [provider.model];
+  return [
+    provider.model,
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+  ].filter((m, i, a) => a.indexOf(m) === i);
+}
+
+async function callOnce(
   repo: GithubRepo,
-  provider: Provider
-): Promise<AiFields | null> {
+  provider: Provider,
+  model: string
+): Promise<{ fields: AiFields | null; retryAfterMs: number | null }> {
   try {
     const body: Record<string, unknown> = {
-      model: provider.model,
+      model,
       temperature: 0.5,
-      max_tokens: 700,
+      max_tokens: 500,
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
         {
@@ -151,7 +194,7 @@ async function callLLM(
     // eat the token budget before the JSON answer. (Note: we intentionally do
     // NOT use Groq's strict json_object mode — gpt-oss trips its validator; the
     // tolerant extractJson below is more reliable.)
-    if (provider.isGptOss) body.reasoning_effort = "low";
+    if (model.includes("gpt-oss")) body.reasoning_effort = "low";
 
     const headers: Record<string, string> = {
       Authorization: `Bearer ${provider.key}`,
@@ -171,33 +214,74 @@ async function callLLM(
       signal: AbortSignal.timeout(15000),
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+      // 429 = rate limited (Groq free tier is 8k tokens/min). Surface how long
+      // to wait so the caller can back off instead of dropping the repo.
+      if (res.status === 429 || res.status >= 500) {
+        const hdr = Number(res.headers.get("retry-after"));
+        const wait = Number.isFinite(hdr) && hdr > 0 ? hdr * 1000 : 2500;
+        return { fields: null, retryAfterMs: Math.min(wait, 8000) };
+      }
+      return { fields: null, retryAfterMs: null };
+    }
+
     const data = await res.json();
     const content: string | undefined = data?.choices?.[0]?.message?.content;
-    if (!content) return null;
+    if (!content) return { fields: null, retryAfterMs: null };
 
     const parsed = extractJson(content);
-    if (!parsed) return null;
+    if (!parsed) return { fields: null, retryAfterMs: null };
 
     return {
-      title: typeof parsed.title === "string" ? parsed.title.slice(0, 42) : null,
-      tagline:
-        typeof parsed.tagline === "string" ? parsed.tagline.slice(0, 90) : null,
-      category:
-        typeof parsed.category === "string"
-          ? parsed.category.slice(0, 30)
-          : null,
-      stack: Array.isArray(parsed.stack)
-        ? parsed.stack.filter((s): s is string => typeof s === "string").slice(0, 4)
-        : [],
-      highlight:
-        typeof parsed.highlight === "number" && Number.isFinite(parsed.highlight)
-          ? Math.min(10, Math.max(1, Math.round(parsed.highlight)))
-          : null,
+      fields: {
+        title:
+          typeof parsed.title === "string"
+            ? fixAcronyms(trimWords(parsed.title, 42))
+            : null,
+        tagline:
+          typeof parsed.tagline === "string"
+            ? fixAcronyms(trimWords(parsed.tagline, 90))
+            : null,
+        category:
+          typeof parsed.category === "string"
+            ? fixAcronyms(trimWords(parsed.category, 28))
+            : null,
+        stack: Array.isArray(parsed.stack)
+          ? parsed.stack
+              .filter((s): s is string => typeof s === "string")
+              .slice(0, 4)
+          : [],
+        highlight:
+          typeof parsed.highlight === "number" &&
+          Number.isFinite(parsed.highlight)
+            ? Math.min(10, Math.max(1, Math.round(parsed.highlight)))
+            : null,
+      },
+      retryAfterMs: null,
     };
   } catch {
-    return null;
+    return { fields: null, retryAfterMs: null };
   }
+}
+
+/**
+ * Call the LLM with backoff, walking the model chain when a model is rate
+ * limited. This is what keeps a cold build from silently dropping repos back to
+ * their raw GitHub text.
+ */
+async function callLLM(
+  repo: GithubRepo,
+  provider: Provider
+): Promise<AiFields | null> {
+  for (const model of modelChain(provider)) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { fields, retryAfterMs } = await callOnce(repo, provider, model);
+      if (fields) return fields;
+      if (retryAfterMs == null) break; // hard failure — try the next model
+      await sleep(retryAfterMs);
+    }
+  }
+  return null;
 }
 
 export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
@@ -231,7 +315,15 @@ export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
       if (!result) throw new Error("enrich-miss");
       return result;
     },
-    ["repo-enrich", String(repo.id), repo.updated_at, provider.model],
+    // Bump CACHE_VERSION whenever the prompt or output formatting changes, so
+    // previously cached results are regenerated instead of served stale.
+    [
+      "repo-enrich",
+      CACHE_VERSION,
+      String(repo.id),
+      repo.updated_at,
+      provider.model,
+    ],
     { revalidate: 60 * 60 * 24 * 7 }
   );
 
@@ -263,7 +355,7 @@ export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
  */
 export async function enrichRepos(
   repos: GithubRepo[],
-  concurrency = 4
+  concurrency = 3
 ): Promise<EnrichedRepo[]> {
   const results: EnrichedRepo[] = new Array(repos.length);
   let cursor = 0;
