@@ -12,14 +12,16 @@ import {
   getGithubRepos,
   getLiveDeploymentCount,
 } from "@/lib/github";
+import { getFeaturedProjects } from "@/lib/showcase";
 
 export default async function HomePage() {
   // Live GitHub data (ISR, refreshed hourly). Falls back gracefully if the API
   // is unreachable, so the page always renders.
-  const [profile, repos, deployments] = await Promise.all([
+  const [profile, repos, deployments, featured] = await Promise.all([
     getGithubProfile(),
     getGithubRepos(),
     getLiveDeploymentCount(),
+    getFeaturedProjects(),
   ]);
 
   const stats = [
@@ -48,7 +50,7 @@ export default async function HomePage() {
         <Hero stats={stats} latest={latest} />
         <About />
         <WhatIDo />
-        <Work />
+        <Work projects={featured} />
         <Skills />
         <Journey />
         <Contact />

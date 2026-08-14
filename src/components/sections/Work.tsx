@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { featuredProjects } from "@/data/projects";
+import type { Project } from "@/data/projects";
 import { SectionHeading } from "@/components/ui/SectionHeading";
 import { ProjectRow } from "./ProjectRow";
 import { Magnetic } from "@/components/ui/Magnetic";
 import { ArrowIcon } from "@/components/ui/Icons";
 
-export function Work() {
+/** `projects` is supplied by the server page (AI-ranked, live from GitHub). */
+export function Work({ projects }: { projects: Project[] }) {
   return (
     <section
       id="work"
@@ -20,7 +21,7 @@ export function Work() {
       />
 
       <div className="border-t border-line">
-        {featuredProjects.map((project, i) => (
+        {projects.map((project, i) => (
           <ProjectRow key={project.id} project={project} i={i} />
         ))}
       </div>

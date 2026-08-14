@@ -37,6 +37,11 @@ export type EnrichedRepo = {
   stargazers_count: number;
   updated_at: string;
   aiEnhanced: boolean;
+  /** 1-10 portfolio-worthiness rating from the LLM (5 when unrated). */
+  highlight: number;
+  /** Original repo name, kept for stable keys/slugs. */
+  name: string;
+  topics: string[];
 };
 
 type Provider = {
@@ -80,11 +85,12 @@ function resolveProvider(): Provider | null {
   return null;
 }
 
-const SYSTEM_PROMPT = `You are a portfolio copywriter. Given a GitHub repository, respond with ONLY a JSON object (no prose, no code fences) with exactly these keys:
+const SYSTEM_PROMPT = `You are a portfolio curator and copywriter. Given a GitHub repository, respond with ONLY a JSON object (no prose, no code fences) with exactly these keys:
 - "title": a clean product-style name in Title Case, no dashes or underscores, max 4 words
 - "tagline": a punchy one-line summary, max 9 words, no trailing period
 - "category": 2-3 words describing the domain, e.g. "AI / Full-Stack", "Real-Time", "Data Engineering"
 - "stack": an array of up to 4 key technologies as short strings
+- "highlight": an integer 1-10 rating how impressive this project is on a software-engineering portfolio. Judge technical depth, completeness and real-world usefulness. A substantial full-stack or AI product scores 8-10; a solid applied project 5-7; a small script, tutorial follow-along, coursework or config repo scores 1-4.
 Stay truthful to the repository. Never invent features.`;
 
 /** "Ai-Task-Management-System" -> "AI Task Management System" */
@@ -116,6 +122,8 @@ type AiFields = {
   tagline: string | null;
   category: string | null;
   stack: string[];
+  /** 1-10 rating of how portfolio-worthy the project is (drives ranking). */
+  highlight: number | null;
 };
 
 async function callLLM(
@@ -182,6 +190,10 @@ async function callLLM(
       stack: Array.isArray(parsed.stack)
         ? parsed.stack.filter((s): s is string => typeof s === "string").slice(0, 4)
         : [],
+      highlight:
+        typeof parsed.highlight === "number" && Number.isFinite(parsed.highlight)
+          ? Math.min(10, Math.max(1, Math.round(parsed.highlight)))
+          : null,
     };
   } catch {
     return null;
@@ -201,6 +213,9 @@ export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
     stargazers_count: repo.stargazers_count,
     updated_at: repo.updated_at,
     aiEnhanced: false,
+    highlight: 5,
+    name: repo.name,
+    topics: repo.topics || [],
   };
 
   const provider = resolveProvider();
@@ -234,10 +249,34 @@ export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
     tagline: ai.tagline || fallback.tagline,
     category: ai.category || fallback.category,
     stack: ai.stack.length ? ai.stack : fallback.stack,
+    highlight: ai.highlight ?? fallback.highlight,
     aiEnhanced: true,
   };
 }
 
-export async function enrichRepos(repos: GithubRepo[]): Promise<EnrichedRepo[]> {
-  return Promise.all(repos.map(enrichRepo));
+/**
+ * Enrich many repos with bounded concurrency.
+ *
+ * Firing every request at once trips provider burst limits and silently drops
+ * some repos back to the raw fallback, so we run a small number of workers
+ * instead — reliable, and still fast because results are cached per repo.
+ */
+export async function enrichRepos(
+  repos: GithubRepo[],
+  concurrency = 4
+): Promise<EnrichedRepo[]> {
+  const results: EnrichedRepo[] = new Array(repos.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < repos.length) {
+      const i = cursor++;
+      results[i] = await enrichRepo(repos[i]);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, repos.length) }, worker)
+  );
+  return results;
 }

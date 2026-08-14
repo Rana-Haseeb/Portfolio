@@ -46,17 +46,23 @@ You maintain **three things**: your photo, your résumé, and one number. Everyt
 | **Public repositories** stat | GitHub profile API | hourly |
 | **Live deployments** stat | Count of repos with a Website URL | hourly |
 | **"Currently building…"** line | Your most recently pushed repo | hourly |
+| **Home "Things I've built"** (top 5) | GitHub + AI ranking | hourly |
+| **`/work` "Top projects"** (top 9) | GitHub + AI ranking | hourly |
 | **"Latest from GitHub"** feed (6 newest) | GitHub repos API | hourly |
-| **AI-polished titles & taglines** for the feed | Groq LLM (gpt-oss-120b) | on repo change (cached) |
+| **AI titles, taglines, categories & stacks** | Groq LLM (gpt-oss-120b) | on repo change (cached) |
 
 > Powered by Next.js **ISR** (`revalidate`) — the page regenerates in the background, so visitors always get an instant, current page.
 
+### How projects are chosen
+
+Nothing is hand-listed. Every repo is scored on **structured signals** (is it deployed? stars, recency, documentation, topics) blended with the LLM's **1-10 portfolio-worthiness rating**, which judges technical depth and separates real products from scripts and coursework. The highest scorers fill the home page and `/work`. Push something strong and it climbs in by itself.
+
 ## ✋ What you maintain (rarely)
 
-- **`profile.jpg`** — your photo (hosted externally, never committed — see below)
+- **`profile.jpg`** — your photo in `public/images/`
 - **`resume.pdf`** — drop it in `/public`
 - **"Products shipped"** stat — one hardcoded number in `src/app/page.tsx`
-- *(optional)* the hand-curated **featured projects** on the home page, if you want to spotlight a specific build
+- *(optional)* `EXCLUDED` in `src/lib/showcase.ts` — repos you never want featured
 
 ## 🎩 Signature interactions
 

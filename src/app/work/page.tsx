@@ -4,7 +4,8 @@ import { Navbar } from "@/components/layout/Navbar";
 import { Footer } from "@/components/layout/Footer";
 import { ProjectRow } from "@/components/sections/ProjectRow";
 import { GithubFeed } from "@/components/sections/GithubFeed";
-import { topProjects } from "@/data/projects";
+import { getTopProjects } from "@/lib/showcase";
+import type { Project } from "@/data/projects";
 import { site } from "@/data/site";
 import { ArrowIcon } from "@/components/ui/Icons";
 
@@ -19,7 +20,11 @@ export const metadata: Metadata = {
   },
 };
 
-export default function WorkPage() {
+export default async function WorkPage() {
+  // AI-ranked, live from GitHub (ISR). Falls back to the curated list if the
+  // API or the LLM is unavailable.
+  const topProjects = await getTopProjects();
+
   return (
     <>
       <Navbar />
@@ -46,7 +51,7 @@ export default function WorkPage() {
         </header>
 
         <div className="border-t border-line">
-          {topProjects.map((project, i) => (
+          {topProjects.map((project: Project, i: number) => (
             <ProjectRow key={project.id} project={project} i={i} />
           ))}
         </div>
