@@ -3,6 +3,9 @@ const nextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   compress: true,
+  // Pages call the GitHub + LLM APIs while prerendering. A cold build with
+  // rate-limit backoff can exceed the 60s default, so give it real headroom.
+  staticPageGenerationTimeout: 240,
   images: {
     formats: ["image/avif", "image/webp"],
     // Hosts allowed for next/image. Covers the common free image hosts you might

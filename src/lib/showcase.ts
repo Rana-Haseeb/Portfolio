@@ -18,6 +18,7 @@
  * AI is unavailable, so the sections are never empty.
  */
 
+import { unstable_cache } from "next/cache";
 import { getGithubRepos, type GithubRepo } from "./github";
 import { enrichRepos, type EnrichedRepo } from "./ai";
 import { featuredProjects, topProjects, type Project } from "@/data/projects";
@@ -26,7 +27,10 @@ import { featuredProjects, topProjects, type Project } from "@/data/projects";
  * How many top-pre-scored repos get sent to the LLM. Generous enough that good
  * older work competes, bounded so a cold build stays within rate limits.
  */
-const CANDIDATE_POOL = 18;
+const CANDIDATE_POOL = 14;
+
+/** Bump alongside the AI prompt so a stale ranking is regenerated. */
+const SHOWCASE_VERSION = "v4";
 
 /**
  * Repos kept out of the showcase (lowercased names). This site's own repo is
@@ -121,14 +125,19 @@ function reindex(list: Project[]): Project[] {
   return list.map((p, i) => ({ ...p, index: String(i + 1).padStart(2, "0") }));
 }
 
+/** How many ranked projects to compute once and share across pages. */
+const SHOWCASE_SIZE = 9;
+
 /**
- * Returns the top `limit` projects, AI-ranked, from live GitHub data.
- * `fallback` is used verbatim if the live pipeline yields nothing.
+ * Build the ranked showcase. Computed ONCE and cached, then sliced by each page
+ * — so the home page and /work always agree, and a build spends one set of LLM
+ * calls instead of one per page (which used to double rate-limit pressure and
+ * let the two pages disagree).
  */
-async function getRanked(limit: number, fallback: Project[]): Promise<Project[]> {
-  try {
+const buildShowcase = unstable_cache(
+  async (): Promise<Project[]> => {
     const all = (await getGithubRepos()).filter(isEligible);
-    if (all.length === 0) return reindex(fallback.slice(0, limit));
+    if (all.length === 0) return [];
 
     // Stage 1 — pre-score the whole account, keep the strongest candidates.
     const candidates = [...all]
@@ -139,14 +148,24 @@ async function getRanked(limit: number, fallback: Project[]): Promise<Project[]>
     const enriched = await enrichRepos(candidates);
 
     // Drop anything the LLM judged clearly weak, but never starve the list.
-    const strong = enriched.filter((r) => !r.aiEnhanced || r.highlight >= 4);
-    const pool = strong.length >= limit ? strong : enriched;
+    const strong = enriched.filter((r) => !r.aiEnhanced || r.highlight >= 5);
+    const pool = strong.length >= SHOWCASE_SIZE ? strong : enriched;
 
-    const ranked = [...pool].sort((a, b) => finalScore(b) - finalScore(a));
-    const chosen = ranked.slice(0, limit);
-    if (chosen.length === 0) return reindex(fallback.slice(0, limit));
+    return [...pool]
+      .sort((a, b) => finalScore(b) - finalScore(a))
+      .slice(0, SHOWCASE_SIZE)
+      .map((repo, i) => toProject(repo, i, i === 0));
+  },
+  ["showcase", SHOWCASE_VERSION],
+  { revalidate: 60 * 60 }
+);
 
-    return chosen.map((repo, i) => toProject(repo, i, i === 0));
+/** Shared accessor with a safe fallback so a section is never empty. */
+async function getShowcase(limit: number, fallback: Project[]) {
+  try {
+    const ranked = await buildShowcase();
+    if (ranked.length === 0) return reindex(fallback.slice(0, limit));
+    return reindex(ranked.slice(0, limit));
   } catch {
     return reindex(fallback.slice(0, limit));
   }
@@ -154,10 +173,10 @@ async function getRanked(limit: number, fallback: Project[]): Promise<Project[]>
 
 /** Home page — the 5 strongest projects. */
 export function getFeaturedProjects(): Promise<Project[]> {
-  return getRanked(5, [...featuredProjects]);
+  return getShowcase(5, [...featuredProjects]);
 }
 
 /** /work page — the 9 best builds. */
 export function getTopProjects(): Promise<Project[]> {
-  return getRanked(9, [...topProjects]);
+  return getShowcase(9, [...topProjects]);
 }

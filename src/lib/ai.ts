@@ -85,12 +85,21 @@ function resolveProvider(): Provider | null {
   return null;
 }
 
-const SYSTEM_PROMPT = `You are a portfolio curator and copywriter. Given a GitHub repository, respond with ONLY a JSON object (no prose, no code fences) with exactly these keys:
-- "title": a clean product-style name in Title Case, no dashes or underscores, max 4 words
-- "tagline": a punchy one-line summary, max 9 words, no trailing period
-- "category": 2-3 words describing the domain, e.g. "AI / Full-Stack", "Real-Time", "Data Engineering"
+const SYSTEM_PROMPT = `You are a portfolio curator and copywriter for a software engineer. Given a GitHub repository, respond with ONLY a JSON object (no prose, no code fences) with exactly these keys:
+
+- "title": the project's product name in Title Case. Keep a real product name if the description states one (e.g. "TaskFlow", "Plume", "Inkwell"). No dashes or underscores. Max 4 words.
+- "tagline": ONE specific sentence of 7-13 words describing what the project actually DOES. Name the concrete capability or the standout technique. No trailing period.
+    GOOD: "Six AI agents research, debate, and cite verifiable sources"
+    GOOD: "Real-time Kanban board with AI-generated task breakdowns"
+    BAD (too vague): "AI powered blogging", "Track income expenses", "NYC traffic insights"
+- "category": 2-3 words for the domain, e.g. "AI / Full-Stack", "Real-Time", "Data Engineering"
 - "stack": an array of up to 4 key technologies as short strings
-- "highlight": an integer 1-10 rating how impressive this project is on a software-engineering portfolio. Judge technical depth, completeness and real-world usefulness. A substantial full-stack or AI product scores 8-10; a solid applied project 5-7; a small script, tutorial follow-along, coursework or config repo scores 1-4.
+- "highlight": an integer 1-10 for how impressive this is on an engineering portfolio. Weigh technical depth, system complexity, and real-world usefulness — NOT how recent it is.
+    9-10: multi-service or agentic AI systems, real-time infrastructure, end-to-end data pipelines
+    7-8: complete full-stack products (auth, database, deployment)
+    5-6: solid single-purpose apps and dashboards
+    1-4: scripts, static pages, coursework, placeholders
+
 Stay truthful to the repository. Never invent features.`;
 
 /** "Ai-Task-Management-System" -> "AI Task Management System" */
@@ -126,6 +135,20 @@ function fixAcronyms(text: string): string {
     .replace(/\bLlm\b/gi, "LLM");
 }
 
+/** Pull a JSON array out of a model response, tolerating fences/prose. */
+function extractJsonArray(text: string): unknown[] | null {
+  try {
+    const cleaned = text.replace(/```(?:json)?/gi, "");
+    const start = cleaned.indexOf("[");
+    const end = cleaned.lastIndexOf("]");
+    if (start === -1 || end === -1 || end <= start) return null;
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Pull the first JSON object out of a model response, tolerating fences/prose. */
 function extractJson(text: string): Record<string, unknown> | null {
   try {
@@ -149,44 +172,60 @@ type AiFields = {
 };
 
 /** Bump when the prompt or output formatting changes, to invalidate old cache. */
-const CACHE_VERSION = "v2";
+const CACHE_VERSION = "v3";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Model chain, tried in order. The primary is the highest quality; the llama
- * fallbacks spend no reasoning tokens, so they still succeed when the
- * tokens-per-minute budget is tight (Groq free tier is 8k TPM, and a cold build
- * enriches dozens of repos at once).
+ * Model chain, tried in order. Quality matters more than speed here: mixing in a
+ * much weaker model produces thinner copy AND different highlight ratings, which
+ * makes the ranking jump around between builds. So we retry the primary
+ * patiently first and only step down to comparable models.
  */
 function modelChain(provider: Provider): string[] {
   if (provider.isOpenRouter) return [provider.model];
-  return [
-    provider.model,
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-  ].filter((m, i, a) => a.indexOf(m) === i);
+  return [provider.model, "openai/gpt-oss-20b", "llama-3.3-70b-versatile"].filter(
+    (m, i, a) => a.indexOf(m) === i
+  );
 }
 
+/** Describe one repo for the model. */
+function repoBlock(repo: GithubRepo, n: number): string {
+  return `${n}. name: ${repo.name}
+   description: ${repo.description ?? "(none)"}
+   language: ${repo.language ?? "unknown"}
+   topics: ${(repo.topics || []).join(", ") || "(none)"}
+   deployed: ${repo.homepage ? "yes" : "no"}`;
+}
+
+/**
+ * Enrich a BATCH of repos in a single request.
+ *
+ * This is the key to staying inside the provider's tokens-per-minute budget:
+ * sending the ~400-token system prompt once per repo blew the whole allowance
+ * after ~10 repos (measured), which silently dropped the rest back to raw
+ * GitHub text. Batching sends it once per group instead — a few thousand tokens
+ * total rather than ten thousand — so every repo actually gets enriched.
+ */
 async function callOnce(
-  repo: GithubRepo,
+  repos: GithubRepo[],
   provider: Provider,
   model: string
-): Promise<{ fields: AiFields | null; retryAfterMs: number | null }> {
+): Promise<{ fields: (AiFields | null)[] | null; retryAfterMs: number | null }> {
   try {
     const body: Record<string, unknown> = {
       model,
-      temperature: 0.5,
-      max_tokens: 500,
+      // Deterministic: the same repo must always get the same rating, otherwise
+      // the showcase reshuffles on every rebuild.
+      temperature: 0,
+      max_tokens: 260 * repos.length + 240,
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
         {
           role: "user",
-          content: `Repo name: ${repo.name}\nDescription: ${
-            repo.description ?? "(none)"
-          }\nMain language: ${repo.language ?? "unknown"}\nTopics: ${
-            (repo.topics || []).join(", ") || "(none)"
-          }`,
+          content: `Here are ${repos.length} repositories. Return ONLY a JSON array of exactly ${repos.length} objects, in the SAME ORDER, one per repository.\n\n${repos
+            .map((r, i) => repoBlock(r, i + 1))
+            .join("\n\n")}`,
         },
       ],
     };
@@ -229,36 +268,38 @@ async function callOnce(
     const content: string | undefined = data?.choices?.[0]?.message?.content;
     if (!content) return { fields: null, retryAfterMs: null };
 
-    const parsed = extractJson(content);
-    if (!parsed) return { fields: null, retryAfterMs: null };
+    const arr = extractJsonArray(content);
+    if (!arr) return { fields: null, retryAfterMs: null };
 
-    return {
-      fields: {
+    // Map positionally; a short/ragged array just leaves those repos unenriched.
+    const fields = repos.map((_, i) => {
+      const parsed = arr[i];
+      if (!parsed || typeof parsed !== "object") return null;
+      const p = parsed as Record<string, unknown>;
+      return {
         title:
-          typeof parsed.title === "string"
-            ? fixAcronyms(trimWords(parsed.title, 42))
+          typeof p.title === "string"
+            ? fixAcronyms(trimWords(p.title, 42))
             : null,
         tagline:
-          typeof parsed.tagline === "string"
-            ? fixAcronyms(trimWords(parsed.tagline, 90))
+          typeof p.tagline === "string"
+            ? fixAcronyms(trimWords(p.tagline, 120))
             : null,
         category:
-          typeof parsed.category === "string"
-            ? fixAcronyms(trimWords(parsed.category, 28))
+          typeof p.category === "string"
+            ? fixAcronyms(trimWords(p.category, 28))
             : null,
-        stack: Array.isArray(parsed.stack)
-          ? parsed.stack
-              .filter((s): s is string => typeof s === "string")
-              .slice(0, 4)
+        stack: Array.isArray(p.stack)
+          ? p.stack.filter((s): s is string => typeof s === "string").slice(0, 4)
           : [],
         highlight:
-          typeof parsed.highlight === "number" &&
-          Number.isFinite(parsed.highlight)
-            ? Math.min(10, Math.max(1, Math.round(parsed.highlight)))
+          typeof p.highlight === "number" && Number.isFinite(p.highlight)
+            ? Math.min(10, Math.max(1, Math.round(p.highlight)))
             : null,
-      },
-      retryAfterMs: null,
-    };
+      } satisfies AiFields;
+    });
+
+    return { fields, retryAfterMs: null };
   } catch {
     return { fields: null, retryAfterMs: null };
   }
@@ -270,12 +311,16 @@ async function callOnce(
  * their raw GitHub text.
  */
 async function callLLM(
-  repo: GithubRepo,
+  repos: GithubRepo[],
   provider: Provider
-): Promise<AiFields | null> {
-  for (const model of modelChain(provider)) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const { fields, retryAfterMs } = await callOnce(repo, provider, model);
+): Promise<(AiFields | null)[] | null> {
+  const chain = modelChain(provider);
+  for (let m = 0; m < chain.length; m++) {
+    // Be patient with the primary model — waiting out a rate limit gives better
+    // copy than immediately dropping to a weaker model.
+    const attempts = m === 0 ? 3 : 2;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const { fields, retryAfterMs } = await callOnce(repos, provider, chain[m]);
       if (fields) return fields;
       if (retryAfterMs == null) break; // hard failure — try the next model
       await sleep(retryAfterMs);
@@ -284,8 +329,9 @@ async function callLLM(
   return null;
 }
 
-export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
-  const fallback: EnrichedRepo = {
+/** The un-enriched view of a repo, used whenever the LLM can't be reached. */
+function buildFallback(repo: GithubRepo): EnrichedRepo {
+  return {
     id: repo.id,
     title: prettify(repo.name),
     tagline: repo.description || "",
@@ -301,40 +347,11 @@ export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
     name: repo.name,
     topics: repo.topics || [],
   };
+}
 
-  const provider = resolveProvider();
-  if (!provider) return fallback;
-
-  // Cache keyed by repo id + updated_at (+ model), so the LLM only runs when the
-  // repo changes. Regenerates automatically after a push (updated_at changes the
-  // key) or a model switch. Throwing on a miss keeps transient failures (e.g.
-  // rate limits) OUT of the cache, so they're retried on the next revalidation.
-  const getCached = unstable_cache(
-    async () => {
-      const result = await callLLM(repo, provider);
-      if (!result) throw new Error("enrich-miss");
-      return result;
-    },
-    // Bump CACHE_VERSION whenever the prompt or output formatting changes, so
-    // previously cached results are regenerated instead of served stale.
-    [
-      "repo-enrich",
-      CACHE_VERSION,
-      String(repo.id),
-      repo.updated_at,
-      provider.model,
-    ],
-    { revalidate: 60 * 60 * 24 * 7 }
-  );
-
-  let ai: AiFields | null = null;
-  try {
-    ai = await getCached();
-  } catch {
-    ai = null;
-  }
+/** Merge AI output over the raw fallback. */
+function merge(fallback: EnrichedRepo, ai: AiFields | null): EnrichedRepo {
   if (!ai) return fallback;
-
   return {
     ...fallback,
     title: ai.title || fallback.title,
@@ -346,29 +363,54 @@ export async function enrichRepo(repo: GithubRepo): Promise<EnrichedRepo> {
   };
 }
 
+/** How many repos to describe per request. Keeps each call well inside the TPM budget. */
+const BATCH_SIZE = 7;
+
 /**
- * Enrich many repos with bounded concurrency.
+ * Enrich many repos, batching them into a few requests.
  *
- * Firing every request at once trips provider burst limits and silently drops
- * some repos back to the raw fallback, so we run a small number of workers
- * instead — reliable, and still fast because results are cached per repo.
+ * Results are cached per batch (keyed by the repos' ids + updated_at), so the
+ * LLM only runs when something actually changes. A batch that fails falls back
+ * to raw GitHub data and is retried on the next revalidation.
  */
 export async function enrichRepos(
-  repos: GithubRepo[],
-  concurrency = 3
+  repos: GithubRepo[]
 ): Promise<EnrichedRepo[]> {
-  const results: EnrichedRepo[] = new Array(repos.length);
-  let cursor = 0;
+  const fallbacks = repos.map(buildFallback);
+  const provider = resolveProvider();
+  if (!provider) return fallbacks;
 
-  async function worker() {
-    while (cursor < repos.length) {
-      const i = cursor++;
-      results[i] = await enrichRepo(repos[i]);
-    }
+  const batches: GithubRepo[][] = [];
+  for (let i = 0; i < repos.length; i += BATCH_SIZE) {
+    batches.push(repos.slice(i, i + BATCH_SIZE));
   }
 
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, repos.length) }, worker)
+  const enrichedBatches = await Promise.all(
+    batches.map(async (batch) => {
+      const signature = batch.map((r) => `${r.id}@${r.updated_at}`).join("|");
+      const getCached = unstable_cache(
+        async () => {
+          const result = await callLLM(batch, provider);
+          if (!result) throw new Error("enrich-miss");
+          return result;
+        },
+        // Bump CACHE_VERSION whenever the prompt or output formatting changes,
+        // so previously cached results are regenerated instead of served stale.
+        ["repo-enrich-batch", CACHE_VERSION, provider.model, signature],
+        { revalidate: 60 * 60 * 24 * 7 }
+      );
+      try {
+        return await getCached();
+      } catch {
+        return null;
+      }
+    })
   );
-  return results;
+
+  return repos.map((_, i) => {
+    const batchIndex = Math.floor(i / BATCH_SIZE);
+    const withinBatch = i % BATCH_SIZE;
+    const ai = enrichedBatches[batchIndex]?.[withinBatch] ?? null;
+    return merge(fallbacks[i], ai);
+  });
 }
